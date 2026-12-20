@@ -32,7 +32,9 @@ const ROUND_ORDER = { "0": 0, h: 0, "1": 1, d: 1, "2": 2, e: 2, "3": 3, g: 3, c:
 
 const FINALIST_SPOTS = 20;
 const FINALIST_MIN_COMPS = 3;
+const NEW_FINALIST_MIN_COMPS = 2;
 const DIRECT_TOP_N = 3;
+const BASE_POINTS = 5;
 
 // What-if finals may hold at most this share of the round before the final.
 const WHAT_IF_MAX_SHARE = 0.75;
@@ -83,9 +85,11 @@ function eventPoints(rows, { formula, scope, whatIf }) {
   const orders = [...new Set(rows.map(roundOrder))].sort((a, b) => a - b);
   const finalOrder = orders[orders.length - 1];
 
-  // Each competitor's last (furthest) round in this event.
+  // Each competitor's last (furthest) round in this event, and whether they had any valid solve.
   const last = new Map();
+  const hasValid = new Set();
   for (const r of rows) {
+    if (r.best > 0) hasValid.add(r.wca_id);
     const order = roundOrder(r);
     const prev = last.get(r.wca_id);
     if (!prev || order > prev.order) last.set(r.wca_id, { order, pos: r.pos, valid: r.best > 0 });
@@ -156,6 +160,11 @@ function eventPoints(rows, { formula, scope, whatIf }) {
     const place = 1 + ranked.filter((o) => better(o, c)).length;
     points.set(c.wcaId, pointsFor(place, n, formula));
   }
+  if (scope === "finalistsBase") {
+    for (const wcaId of hasValid) {
+      points.set(wcaId, (points.get(wcaId) || 0) + BASE_POINTS);
+    }
+  }
   return { points, standing, final };
 }
 
@@ -190,17 +199,31 @@ function competitionPoints(results, options) {
 }
 
 function computeDirectQualification(dataById, options) {
+  // Count main + Mental Breakdown competitions attended per competitor.
+  const compsByWcaId = new Map();
+  for (const comp of COMPETITIONS) {
+    const results = dataById.get(comp.id);
+    if (!results || !results.length) continue;
+    const seen = new Set();
+    for (const r of results) {
+      if (seen.has(r.wca_id)) continue;
+      seen.add(r.wca_id);
+      compsByWcaId.set(r.wca_id, (compsByWcaId.get(r.wca_id) || 0) + 1);
+    }
+  }
+
   const mainComps = COMPETITIONS.filter((c) => !c.mentalBreakdown);
   const directByWcaId = new Map();
   const byComp = new Map();
   const unplayedMainComps = [];
   let duplicateCount = 0;
+  let ineligibleCount = 0;
 
   for (const comp of mainComps) {
     const results = dataById.get(comp.id);
     if (!results || !results.length) {
       unplayedMainComps.push(comp);
-      byComp.set(comp.id, { played: false, awarded: new Map(), duplicates: new Map() });
+      byComp.set(comp.id, { played: false, awarded: new Map(), duplicates: new Map(), ineligible: new Map() });
       continue;
     }
 
@@ -209,9 +232,14 @@ function computeDirectQualification(dataById, options) {
     const top3 = sorted.filter((p) => p.rank !== null && p.rank <= DIRECT_TOP_N && p.total > 0);
     const awarded = new Map();
     const duplicates = new Map();
+    const ineligible = new Map();
 
     for (const p of top3) {
-      if (!directByWcaId.has(p.wcaId)) {
+      const compsAttended = compsByWcaId.get(p.wcaId) || 0;
+      if (compsAttended < NEW_FINALIST_MIN_COMPS) {
+        ineligible.set(p.wcaId, { place: p.rank, comps: compsAttended });
+        ineligibleCount++;
+      } else if (!directByWcaId.has(p.wcaId)) {
         directByWcaId.set(p.wcaId, { compId: comp.id, compTab: comp.tab, place: p.rank, extras: [] });
         awarded.set(p.wcaId, p.rank);
       } else {
@@ -222,14 +250,17 @@ function computeDirectQualification(dataById, options) {
       }
     }
 
-    byComp.set(comp.id, { played: true, awarded, duplicates });
+    byComp.set(comp.id, { played: true, awarded, duplicates, ineligible });
   }
 
   const playedMainComps = mainComps.length - unplayedMainComps.length;
   const basePointsSpots = Math.max(0, FINALIST_SPOTS - mainComps.length * DIRECT_TOP_N);
   const reservedDirectSpots = unplayedMainComps.length * DIRECT_TOP_N;
   const pointsSpots = Math.max(0, FINALIST_SPOTS - reservedDirectSpots - directByWcaId.size);
-  const extraDirectFromTies = Math.max(0, directByWcaId.size + duplicateCount - playedMainComps * DIRECT_TOP_N);
+  const extraDirectFromTies = Math.max(
+    0,
+    directByWcaId.size + duplicateCount + ineligibleCount - playedMainComps * DIRECT_TOP_N
+  );
 
   return {
     directByWcaId,
@@ -237,6 +268,7 @@ function computeDirectQualification(dataById, options) {
     unplayedMainComps,
     playedMainComps,
     duplicateCount,
+    ineligibleCount,
     basePointsSpots,
     reservedDirectSpots,
     pointsSpots,
@@ -266,8 +298,8 @@ function overallPoints(dataById, options, qual = null) {
 
 /**
  * Classic mode: top 20 by total among people with at least 3 competitions (ties included).
- * New mode: direct ticket holders qualify regardless of comp count; remaining spots
- * go to the top non-direct competitors with at least 3 competitions (ties included).
+ * New mode: direct ticket holders (with at least 2 main/MB competitions) qualify directly;
+ * remaining spots go to the top non-direct competitors with at least 2 main/MB competitions (ties included).
  */
 function markFinalists(people, qual = null) {
   if (!qual) {
@@ -283,7 +315,7 @@ function markFinalists(people, qual = null) {
   }
 
   const eligible = people
-    .filter((p) => !qual.directByWcaId.has(p.wcaId) && p.comps >= FINALIST_MIN_COMPS)
+    .filter((p) => !qual.directByWcaId.has(p.wcaId) && p.comps >= NEW_FINALIST_MIN_COMPS)
     .sort((a, b) => b.total - a.total);
   const cutoff = qual.pointsSpots > 0 && eligible.length > 0
     ? eligible[Math.min(qual.pointsSpots, eligible.length) - 1].total
@@ -300,7 +332,7 @@ function markFinalists(people, qual = null) {
         title += `. Also top ${DIRECT_TOP_N} (${extraText}) — ${ticket.extras.length} ${spotWord} moved to overall points`;
       }
       p.badge = { className: "badge-finalist badge-direct", text: `Direct · ${ticket.compTab}`, title };
-    } else if (p.comps >= FINALIST_MIN_COMPS && p.total >= cutoff - 1e-9) {
+    } else if (p.comps >= NEW_FINALIST_MIN_COMPS && p.total >= cutoff - 1e-9) {
       p.finalist = "points";
       p.badge = { className: "badge-finalist", text: "Points", title: "Qualified via overall points" };
     } else {
@@ -512,16 +544,27 @@ function renderCompetition(comp, results, options, qual = null) {
               text: `Already qualified (${dup.fromTab})`,
               title: `${ordinal(dup.place)} at ${comp.tab}; already qualified via ${dup.fromTab} — this spot moves to overall points`,
             };
+          } else if (compQual.ineligible.has(p.wcaId)) {
+            const info = compQual.ineligible.get(p.wcaId);
+            p.badge = {
+              className: "badge-finalist badge-repeat",
+              text: `Needs ${NEW_FINALIST_MIN_COMPS} comps`,
+              title: `${ordinal(info.place)} at ${comp.tab}; only ${info.comps} comp so far (min. ${NEW_FINALIST_MIN_COMPS} main/MB comps required) — this spot moves to overall points`,
+            };
           }
         }
         const awardedCount = compQual.awarded.size;
         const dupCount = compQual.duplicates.size;
+        const ineligibleCount = compQual.ineligible.size;
         const summary = [
           el("span", { className: "badge-finalist badge-direct", textContent: "Direct ticket" }),
           ` ${awardedCount} direct ${awardedCount === 1 ? "ticket" : "tickets"} awarded from the top ${DIRECT_TOP_N}`,
         ];
         if (dupCount) {
           summary.push(` · ${dupCount} repeat top-${DIRECT_TOP_N} ${dupCount === 1 ? "spot" : "spots"} moved to overall points`);
+        }
+        if (ineligibleCount) {
+          summary.push(` · ${ineligibleCount} top-${DIRECT_TOP_N} ${ineligibleCount === 1 ? "spot" : "spots"} under ${NEW_FINALIST_MIN_COMPS} comps moved to overall points`);
         }
         summary.push(".");
         content.push(el("p", { className: "meta" }, summary));
@@ -570,14 +613,17 @@ function renderOverall(dataById, options, qual = null) {
     if (qual.duplicateCount) {
       details.push(`+${qual.duplicateCount} repeat top-${DIRECT_TOP_N}`);
     }
+    if (qual.ineligibleCount) {
+      details.push(`+${qual.ineligibleCount} under ${NEW_FINALIST_MIN_COMPS} comps`);
+    }
     if (qual.extraDirectFromTies) {
       details.push(`−${qual.extraDirectFromTies} 3rd-place tie`);
     }
     const parts = [
       el("span", { className: "badge-finalist badge-direct", textContent: "Direct · SCI" }),
-      ` = top ${DIRECT_TOP_N} at SCI–SCV (no Mental Breakdown; ${directCount} direct). `,
+      ` = top ${DIRECT_TOP_N} at SCI–SCV (no Mental Breakdown, min. ${NEW_FINALIST_MIN_COMPS} main/MB comps; ${directCount} direct). `,
       el("span", { className: "badge-finalist", textContent: "Points" }),
-      ` = top ${qual.pointsSpots} remaining with at least ${FINALIST_MIN_COMPS} competitions (${details.join(", ")}; ${pointsCount} qualified, ties included). `,
+      ` = top ${qual.pointsSpots} remaining with at least ${NEW_FINALIST_MIN_COMPS} main/MB competitions (${details.join(", ")}; ${pointsCount} qualified, ties included). `,
       `Total finalists: ${totalFinalists}`,
     ];
     if (qual.unplayedMainComps.length) {
@@ -645,7 +691,12 @@ function whatIfSummary({ whatIf, scope }) {
   const size = whatIf.mode === "percent"
     ? `top ${whatIf.value}% of the round before the final`
     : `top ${whatIf.value} of the round before the final`;
-  return `${size}; ${scope === "everyone" ? "everyone in the event scores" : "only the custom finalists score"}`;
+  const scoring = scope === "everyone"
+    ? "everyone in the event scores"
+    : scope === "finalistsBase"
+      ? `custom finalists score + ${BASE_POINTS} base points for everyone with a valid solve`
+      : "only the custom finalists score";
+  return `${size}; ${scoring}`;
 }
 
 async function main() {

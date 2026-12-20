@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SC Points Analysis</title>
   <!-- Bump ?v= on every CSS/JS link (both pages) when you change those files, so browsers fetch the new version. -->
-  <link rel="stylesheet" href="css/style.css?v=12">
+  <link rel="stylesheet" href="css/style.css?v=14">
 </head>
 <body>
   <header>
@@ -53,6 +53,10 @@
           Only finalists
         </label>
         <label>
+          <input type="radio" name="scope" value="finalistsBase">
+          Only finalists + base points (5 pts for everyone with a valid solve)
+        </label>
+        <label>
           <input type="radio" name="scope" value="everyone">
           Everyone in the event
         </label>
@@ -65,7 +69,7 @@
         </label>
         <label>
           <input type="radio" name="qualification" value="new">
-          New: top 3 at SCI–SCV (no Mental Breakdown) qualify directly; remaining spots (5 + repeat top-3s) by overall points (min. 3 comps)
+          New: top 3 at SCI–SCV (no Mental Breakdown) qualify directly; remaining spots (5 + repeat/ineligible top-3s) by overall points (min. 2 main/MB comps required for either)
         </label>
       </fieldset>
       <fieldset class="what-if">
@@ -108,7 +112,7 @@
       &copy; <span id="year"></span> SC Points Analysis</p>
   </footer>
 
-  <script src="js/points.js?v=12" defer></script>
-  <script src="js/main.js?v=12" defer></script>
+  <script src="js/points.js?v=14" defer></script>
+  <script src="js/main.js?v=14" defer></script>
 </body>
 </html>
