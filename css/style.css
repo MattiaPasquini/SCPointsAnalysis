@@ -14,6 +14,8 @@
   --error: #d1242f;
   --success: #1a7f37;
   --success-bg: #dafbe1;
+  --direct: #0969da;
+  --direct-bg: #ddf4ff;
   --series-1: #0969da;
   --series-2: #bf3989;
   --series-3: #9a6700;
@@ -34,6 +36,8 @@
     --error: #f85149;
     --success: #3fb950;
     --success-bg: #12261e;
+    --direct: #4493f8;
+    --direct-bg: #122136;
     --series-1: #4493f8;
     --series-2: #db61a2;
     --series-3: #d29922;
@@ -270,6 +274,18 @@ thead th.name {
   border-radius: 999px;
   padding: 0 0.45rem;
   vertical-align: 1px;
+}
+
+.badge-direct {
+  color: var(--direct);
+  background: var(--direct-bg);
+  border-color: var(--direct);
+}
+
+.badge-repeat {
+  color: var(--muted);
+  background: var(--surface);
+  border-color: var(--border);
 }
 
 /* Points curve page */

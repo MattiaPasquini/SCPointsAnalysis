@@ -8,8 +8,8 @@ const COMPETITIONS = [
   { id: "SwisscubingCupIII2026", tab: "SCIII", name: "Swisscubing Cup III 2026" },
   { id: "SwisscubingCupIV2026", tab: "SCIV", name: "Swisscubing Cup IV 2026" },
   { id: "SwisscubingCupV2026", tab: "SCV", name: "Swisscubing Cup V 2026" },
-  { id: "SwisscubingCupMBI2026", tab: "SCIMB", name: "Swisscubing Cup Mental Breakdown I 2026", events: ["333bf", "333fm", "444bf", "555bf", "333mbf"] },
-  { id: "SwisscubingCupMBII2026", tab: "SCIIMB", name: "Swisscubing Cup Mental Breakdown II 2026", events: ["333bf", "333fm", "444bf", "555bf", "333mbf"] },
+  { id: "SwisscubingCupMBI2026", tab: "SCIMB", name: "Swisscubing Cup Mental Breakdown I 2026", events: ["333bf", "333fm", "444bf", "555bf", "333mbf"], mentalBreakdown: true },
+  { id: "SwisscubingCupMBII2026", tab: "SCIIMB", name: "Swisscubing Cup Mental Breakdown II 2026", events: ["333bf", "333fm", "444bf", "555bf", "333mbf"], mentalBreakdown: true },
 ];
 // `events` (optional): only these events count for points. Competitors who
 // took part only in other events are treated as not having participated.
@@ -32,6 +32,7 @@ const ROUND_ORDER = { "0": 0, h: 0, "1": 1, d: 1, "2": 2, e: 2, "3": 3, g: 3, c:
 
 const FINALIST_SPOTS = 20;
 const FINALIST_MIN_COMPS = 3;
+const DIRECT_TOP_N = 3;
 
 // What-if finals may hold at most this share of the round before the final.
 const WHAT_IF_MAX_SHARE = 0.75;
@@ -188,7 +189,62 @@ function competitionPoints(results, options) {
   return { events, finals, people: [...people.values()] };
 }
 
-function overallPoints(dataById, options) {
+function computeDirectQualification(dataById, options) {
+  const mainComps = COMPETITIONS.filter((c) => !c.mentalBreakdown);
+  const directByWcaId = new Map();
+  const byComp = new Map();
+  const unplayedMainComps = [];
+  let duplicateCount = 0;
+
+  for (const comp of mainComps) {
+    const results = dataById.get(comp.id);
+    if (!results || !results.length) {
+      unplayedMainComps.push(comp);
+      byComp.set(comp.id, { played: false, awarded: new Map(), duplicates: new Map() });
+      continue;
+    }
+
+    const { people } = competitionPoints(results, options);
+    const sorted = sortRows(people, byPoints((p) => p.total), "desc");
+    const top3 = sorted.filter((p) => p.rank !== null && p.rank <= DIRECT_TOP_N && p.total > 0);
+    const awarded = new Map();
+    const duplicates = new Map();
+
+    for (const p of top3) {
+      if (!directByWcaId.has(p.wcaId)) {
+        directByWcaId.set(p.wcaId, { compId: comp.id, compTab: comp.tab, place: p.rank, extras: [] });
+        awarded.set(p.wcaId, p.rank);
+      } else {
+        const existing = directByWcaId.get(p.wcaId);
+        existing.extras.push({ compId: comp.id, compTab: comp.tab, place: p.rank });
+        duplicates.set(p.wcaId, { place: p.rank, fromTab: existing.compTab });
+        duplicateCount++;
+      }
+    }
+
+    byComp.set(comp.id, { played: true, awarded, duplicates });
+  }
+
+  const playedMainComps = mainComps.length - unplayedMainComps.length;
+  const basePointsSpots = Math.max(0, FINALIST_SPOTS - mainComps.length * DIRECT_TOP_N);
+  const reservedDirectSpots = unplayedMainComps.length * DIRECT_TOP_N;
+  const pointsSpots = Math.max(0, FINALIST_SPOTS - reservedDirectSpots - directByWcaId.size);
+  const extraDirectFromTies = Math.max(0, directByWcaId.size + duplicateCount - playedMainComps * DIRECT_TOP_N);
+
+  return {
+    directByWcaId,
+    byComp,
+    unplayedMainComps,
+    playedMainComps,
+    duplicateCount,
+    basePointsSpots,
+    reservedDirectSpots,
+    pointsSpots,
+    extraDirectFromTies,
+  };
+}
+
+function overallPoints(dataById, options, qual = null) {
   const people = new Map();
   for (const comp of COMPETITIONS) {
     const results = dataById.get(comp.id);
@@ -204,21 +260,53 @@ function overallPoints(dataById, options) {
   }
   const list = [...people.values()];
   for (const p of list) p.comps = Object.keys(p.byComp).length;
-  markFinalists(list);
+  markFinalists(list, qual);
   return list;
 }
 
 /**
- * Finalists: the top 20 by total among people with at least 3 competitions.
- * Anyone tied with the 20th eligible person is also a finalist.
+ * Classic mode: top 20 by total among people with at least 3 competitions (ties included).
+ * New mode: direct ticket holders qualify regardless of comp count; remaining spots
+ * go to the top non-direct competitors with at least 3 competitions (ties included).
  */
-function markFinalists(people) {
+function markFinalists(people, qual = null) {
+  if (!qual) {
+    const eligible = people
+      .filter((p) => p.comps >= FINALIST_MIN_COMPS)
+      .sort((a, b) => b.total - a.total);
+    const cutoff = eligible.length ? eligible[Math.min(FINALIST_SPOTS, eligible.length) - 1].total : Infinity;
+    for (const p of people) {
+      p.finalist = p.comps >= FINALIST_MIN_COMPS && p.total >= cutoff - 1e-9;
+      p.badge = p.finalist ? { className: "badge-finalist", text: "Finalist" } : null;
+    }
+    return;
+  }
+
   const eligible = people
-    .filter((p) => p.comps >= FINALIST_MIN_COMPS)
+    .filter((p) => !qual.directByWcaId.has(p.wcaId) && p.comps >= FINALIST_MIN_COMPS)
     .sort((a, b) => b.total - a.total);
-  const cutoff = eligible.length ? eligible[Math.min(FINALIST_SPOTS, eligible.length) - 1].total : Infinity;
+  const cutoff = qual.pointsSpots > 0 && eligible.length > 0
+    ? eligible[Math.min(qual.pointsSpots, eligible.length) - 1].total
+    : Infinity;
+
   for (const p of people) {
-    p.finalist = p.comps >= FINALIST_MIN_COMPS && p.total >= cutoff - 1e-9;
+    const ticket = qual.directByWcaId.get(p.wcaId);
+    if (ticket) {
+      p.finalist = "direct";
+      let title = `Direct ticket: ${ordinal(ticket.place)} at ${ticket.compTab}`;
+      if (ticket.extras.length) {
+        const extraText = ticket.extras.map((e) => `${ordinal(e.place)} at ${e.compTab}`).join(", ");
+        const spotWord = ticket.extras.length === 1 ? "spot" : "spots";
+        title += `. Also top ${DIRECT_TOP_N} (${extraText}) — ${ticket.extras.length} ${spotWord} moved to overall points`;
+      }
+      p.badge = { className: "badge-finalist badge-direct", text: `Direct · ${ticket.compTab}`, title };
+    } else if (p.comps >= FINALIST_MIN_COMPS && p.total >= cutoff - 1e-9) {
+      p.finalist = "points";
+      p.badge = { className: "badge-finalist", text: "Points", title: "Qualified via overall points" };
+    } else {
+      p.finalist = null;
+      p.badge = null;
+    }
   }
 }
 
@@ -329,7 +417,9 @@ function personCell(p) {
   const link = el("a", {
     href: `${WCA}/persons/${p.wcaId}`, textContent: p.name, target: "_blank", rel: "noopener",
   });
-  const badge = p.finalist ? [" ", el("span", { className: "badge-finalist", textContent: "Finalist" })] : [];
+  const badge = p.badge
+    ? [" ", el("span", { className: p.badge.className, textContent: p.badge.text, title: p.badge.title || "" })]
+    : [];
   return el("td", { className: "name" }, [link, ...badge]);
 }
 
@@ -383,7 +473,7 @@ function pointsTable({ tab, columns, rows, valueOf, extraColumns = [], badgeOf =
   return el("div", { className: "table-wrap" }, el("table", {}, [el("thead", {}, head), el("tbody", {}, body)]));
 }
 
-function renderCompetition(comp, results, options) {
+function renderCompetition(comp, results, options, qual = null) {
   const { events, finals, people } = competitionPoints(results, options);
   const columns = events.map((e) => {
     const f = finals[e];
@@ -398,6 +488,51 @@ function renderCompetition(comp, results, options) {
         (comp.events ? ` (only ${comp.events.map((e) => EVENTS[e] || e).join(", ")} count for points)` : ""),
     }),
   ];
+  if (qual) {
+    if (comp.mentalBreakdown) {
+      content.push(el("p", {
+        className: "meta",
+        textContent: "New system: Mental Breakdown competitions do not award direct finals tickets. Points still count toward overall standings.",
+      }));
+    } else {
+      const compQual = qual.byComp.get(comp.id);
+      if (compQual && compQual.played) {
+        for (const p of people) {
+          if (compQual.awarded.has(p.wcaId)) {
+            const place = compQual.awarded.get(p.wcaId);
+            p.badge = {
+              className: "badge-finalist badge-direct",
+              text: "Direct ticket",
+              title: `Qualified directly for finals (${ordinal(place)} at ${comp.tab})`,
+            };
+          } else if (compQual.duplicates.has(p.wcaId)) {
+            const dup = compQual.duplicates.get(p.wcaId);
+            p.badge = {
+              className: "badge-finalist badge-repeat",
+              text: `Already qualified (${dup.fromTab})`,
+              title: `${ordinal(dup.place)} at ${comp.tab}; already qualified via ${dup.fromTab} — this spot moves to overall points`,
+            };
+          }
+        }
+        const awardedCount = compQual.awarded.size;
+        const dupCount = compQual.duplicates.size;
+        const summary = [
+          el("span", { className: "badge-finalist badge-direct", textContent: "Direct ticket" }),
+          ` ${awardedCount} direct ${awardedCount === 1 ? "ticket" : "tickets"} awarded from the top ${DIRECT_TOP_N}`,
+        ];
+        if (dupCount) {
+          summary.push(` · ${dupCount} repeat top-${DIRECT_TOP_N} ${dupCount === 1 ? "spot" : "spots"} moved to overall points`);
+        }
+        summary.push(".");
+        content.push(el("p", { className: "meta" }, summary));
+      } else {
+        content.push(el("p", {
+          className: "meta",
+          textContent: `New system: no results yet — top ${DIRECT_TOP_N} here will qualify directly for finals.`,
+        }));
+      }
+    }
+  }
   if (options.whatIf) {
     const changed = events.filter((e) => finals[e]);
     const oneRound = events.filter((e) => !finals[e]);
@@ -416,18 +551,46 @@ function renderCompetition(comp, results, options) {
   return content;
 }
 
-function renderOverall(dataById, options) {
-  const people = overallPoints(dataById, options);
+function renderOverall(dataById, options, qual = null) {
+  const people = overallPoints(dataById, options, qual);
   const columns = COMPETITIONS.filter((c) => dataById.has(c.id)).map((c) => ({ key: c.id, label: c.tab, title: c.name }));
-  const finalists = people.filter((p) => p.finalist).length;
   const compsColumn = { label: "Comps", title: "Number of competitions participated in", className: "pts", value: (p) => String(p.comps) };
+  let legend;
+  if (!qual) {
+    const finalists = people.filter((p) => p.finalist).length;
+    legend = el("p", { className: "meta" }, [
+      el("span", { className: "badge-finalist", textContent: "Finalist" }),
+      ` = top ${FINALIST_SPOTS} by total among competitors with at least ${FINALIST_MIN_COMPS} competitions (${finalists} with the current options, ties included).`,
+    ]);
+  } else {
+    const directCount = people.filter((p) => p.finalist === "direct").length;
+    const pointsCount = people.filter((p) => p.finalist === "points").length;
+    const totalFinalists = directCount + pointsCount;
+    const details = [`${qual.basePointsSpots} base`];
+    if (qual.duplicateCount) {
+      details.push(`+${qual.duplicateCount} repeat top-${DIRECT_TOP_N}`);
+    }
+    if (qual.extraDirectFromTies) {
+      details.push(`−${qual.extraDirectFromTies} 3rd-place tie`);
+    }
+    const parts = [
+      el("span", { className: "badge-finalist badge-direct", textContent: "Direct · SCI" }),
+      ` = top ${DIRECT_TOP_N} at SCI–SCV (no Mental Breakdown; ${directCount} direct). `,
+      el("span", { className: "badge-finalist", textContent: "Points" }),
+      ` = top ${qual.pointsSpots} remaining with at least ${FINALIST_MIN_COMPS} competitions (${details.join(", ")}; ${pointsCount} qualified, ties included). `,
+      `Total finalists: ${totalFinalists}`,
+    ];
+    if (qual.unplayedMainComps.length) {
+      const pending = qual.unplayedMainComps.map((c) => c.tab).join(", ");
+      parts.push(` (${qual.reservedDirectSpots} direct spots still open from ${pending})`);
+    }
+    parts.push(".");
+    legend = el("p", { className: "meta" }, parts);
+  }
   return [
     el("h2", { textContent: "Overall" }),
     el("p", { className: "meta", textContent: `${people.length} competitors · points summed across ${columns.length} competitions` }),
-    el("p", { className: "meta" }, [
-      el("span", { className: "badge-finalist", textContent: "Finalist" }),
-      ` = top ${FINALIST_SPOTS} by total among competitors with at least ${FINALIST_MIN_COMPS} competitions (${finalists} with the current options, ties included).`,
-    ]),
+    legend,
     ...(options.whatIf
       ? [el("p", { className: "what-if-note", textContent: `What-if final is on (${whatIfSummary(options)}). It applies to every event with 2+ rounds; open a competition tab to see each event's final size.` })]
       : []),
@@ -465,7 +628,12 @@ function currentOptions(form) {
     const value = Number.isFinite(raw) && raw >= 1 ? raw : 1;
     whatIf = { mode, value: mode === "percent" ? Math.min(value, 75) : value };
   }
-  return { formula: data.get("formula"), scope: data.get("scope"), whatIf };
+  return {
+    formula: data.get("formula"),
+    scope: data.get("scope"),
+    qualification: data.get("qualification") || "classic",
+    whatIf,
+  };
 }
 
 /** Enable/disable the what-if inputs to match the switch. */
@@ -524,9 +692,10 @@ async function main() {
   function render() {
     tabButtons.forEach((b) => b.setAttribute("aria-selected", String(b.textContent === activeTab)));
     const options = currentOptions(form);
+    const qual = options.qualification === "new" ? computeDirectQualification(dataById, options) : null;
     let content;
     if (activeTab === OVERALL_TAB) {
-      content = renderOverall(dataById, options);
+      content = renderOverall(dataById, options, qual);
       if (errors.size) {
         const missing = COMPETITIONS.filter((c) => errors.has(c.id)).map((c) => c.tab).join(", ");
         content.splice(1, 0, el("p", { className: "error", textContent: `Not included (failed to load): ${missing}` }));
@@ -534,7 +703,7 @@ async function main() {
     } else {
       const comp = COMPETITIONS.find((c) => c.tab === activeTab);
       content = dataById.has(comp.id)
-        ? renderCompetition(comp, dataById.get(comp.id), options)
+        ? renderCompetition(comp, dataById.get(comp.id), options, qual)
         : renderError(comp, errors.get(comp.id));
     }
     panel.replaceChildren(...content);
